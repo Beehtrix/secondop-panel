@@ -390,10 +390,18 @@ def _resolve_executable(name):
         return name
     found = shutil.which(name)
     if found is None:
+        # An empty PATH makes which() answer None, while a launch with an empty PATH entry
+        # searches the current directory, so a local executable is still runnable.
+        local = os.path.join(".", name)
+        if os.environ.get("PATH") == "" and os.path.isfile(local) and os.access(local, os.X_OK):
+            return os.path.join(os.getcwd(), name)
         return None
     # A relative PATH entry (PATH=bin:...) gives a relative hit, which would make the launch
-    # depend on the caller's cwd. Normalize so the rail runs the file that was found.
-    return os.path.abspath(found)
+    # depend on the caller's cwd. Join the cwd instead of calling abspath(): abspath() collapses
+    # a `..` after a symlink and would run a different file than the one which() found.
+    if os.path.isabs(found):
+        return found
+    return os.path.join(os.getcwd(), found)
 
 
 def _run_cmd_rail(rail, prompt, timeout):
@@ -911,6 +919,54 @@ def cmd_selftest():
             chk("a relative PATH entry resolves to an absolute path",
                 got is not None and os.path.isabs(got)
                 and os.path.realpath(got) == os.path.realpath(exe))
+
+        # An empty PATH is not an empty lookup: the launch searches the current directory.
+        with _tf.TemporaryDirectory() as td:
+            local = os.path.join(td, "secondop-emptycheck")
+            with open(local, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(local, 0o755)
+            old_cwd, old_path = os.getcwd(), os.environ.get("PATH")
+            try:
+                os.chdir(td)
+                os.environ["PATH"] = ""
+                got = _resolve_executable("secondop-emptycheck")
+            finally:
+                os.chdir(old_cwd)
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            chk("an empty PATH keeps the current-directory lookup",
+                got is not None and os.path.realpath(got) == os.path.realpath(local))
+
+        # A `..` after a symlink in PATH must not be collapsed lexically: which() finds
+        # a/link/../name, which the system resolves through the link to b/name.
+        with _tf.TemporaryDirectory() as td:
+            found_exe = os.path.join(td, "b", "secondop-linkcheck")
+            os.makedirs(os.path.dirname(found_exe))
+            with open(found_exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(found_exe, 0o755)
+            other_exe = os.path.join(td, "a", "secondop-linkcheck")
+            os.makedirs(os.path.dirname(other_exe))
+            with open(other_exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(other_exe, 0o755)
+            os.makedirs(os.path.join(td, "b", "sub"))
+            os.symlink(os.path.join(td, "b", "sub"), os.path.join(td, "a", "link"))
+            old_path = os.environ.get("PATH")
+            try:
+                os.environ["PATH"] = os.path.join(td, "a", "link", "..")
+                got = _resolve_executable("secondop-linkcheck")
+            finally:
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            chk("a .. after a symlink keeps the executable which() found",
+                got is not None
+                and os.path.realpath(got) == os.path.realpath(found_exe))
 
     # --- rules added after the panel reviewed this file (2026-08-10) ---------------------
     chk("nameless rail is refused, not folded into family '?'",
