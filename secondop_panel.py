@@ -388,7 +388,12 @@ def _resolve_executable(name):
     """
     if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
         return name
-    return shutil.which(name)
+    found = shutil.which(name)
+    if found is None:
+        return None
+    # A relative PATH entry (PATH=bin:...) gives a relative hit, which would make the launch
+    # depend on the caller's cwd. Normalize so the rail runs the file that was found.
+    return os.path.abspath(found)
 
 
 def _run_cmd_rail(rail, prompt, timeout):
@@ -403,6 +408,11 @@ def _run_cmd_rail(rail, prompt, timeout):
     if not cmd_tpl:
         return None, "rail %r has no 'cmd'" % rail.get("name"), 0.0
     t0 = time.time()
+    # Resolve first: a missing binary must not leave the prompt file behind, and the prompt
+    # carries source contents.
+    resolved = _resolve_executable(cmd_tpl[0])
+    if resolved is None:
+        return None, "not installed on this machine (%s)" % cmd_tpl[0], time.time() - t0
     fd, tmp = tempfile.mkstemp(prefix="secondop-", suffix=".txt")
     os.close(fd)
     try:
@@ -412,9 +422,6 @@ def _run_cmd_rail(rail, prompt, timeout):
         return None, "prompt file not writable: %s" % str(e)[:80], time.time() - t0
     uses_file = any("{prompt_file}" in a for a in cmd_tpl)
     cmd = [a.replace("{prompt_file}", tmp) for a in cmd_tpl]
-    resolved = _resolve_executable(cmd[0])
-    if resolved is None:
-        return None, "not installed on this machine (%s)" % cmd[0], time.time() - t0
     cmd[0] = resolved
     env = dict(os.environ)
     for k in rail.get("unset_env", []):
@@ -865,16 +872,45 @@ def cmd_selftest():
     chk("paths-only mode carries its own warning",
         "CONTENTS NOT PROVIDED" in block and stats["bytes"] == 0)
 
+    tmpdir = tempfile.gettempdir()
+    def _prompt_files():
+        return {n for n in os.listdir(tmpdir) if n.startswith("secondop-") and n.endswith(".txt")}
+    before = _prompt_files()
     rc, results = run_panel("x", [{"name": "ghost", "family": "gh", "kind": "cmd",
                                    "cmd": ["definitely-not-a-real-binary-xyz"]}],
                             {"quorum": 2, "timeout_s": 5}, task="selftest", quiet=True)
     chk("dead rail => exit 3, not a crash", rc == 3 and results[0]["reply"] is None)
+    chk("a dead rail leaves no prompt file behind", _prompt_files() == before)
     here_exe = os.path.abspath(__file__)
     chk("an absolute command path is used as given", _resolve_executable(here_exe) == here_exe)
     chk("an unknown bare name resolves to nothing",
         _resolve_executable("definitely-not-a-real-binary-xyz") is None)
     chk("a bare name on PATH resolves to an absolute path",
         _resolve_executable("python") is None or os.path.isabs(_resolve_executable("python")))
+    if os.name == "posix":
+        # A relative PATH entry must still give an absolute command path.
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            bindir = os.path.join(td, "bin")
+            os.makedirs(bindir)
+            exe = os.path.join(bindir, "secondop-relcheck")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(exe, 0o755)
+            old_cwd, old_path = os.getcwd(), os.environ.get("PATH")
+            try:
+                os.chdir(td)
+                os.environ["PATH"] = "bin" + os.pathsep + (old_path or "")
+                got = _resolve_executable("secondop-relcheck")
+            finally:
+                os.chdir(old_cwd)
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            chk("a relative PATH entry resolves to an absolute path",
+                got is not None and os.path.isabs(got)
+                and os.path.realpath(got) == os.path.realpath(exe))
 
     # --- rules added after the panel reviewed this file (2026-08-10) ---------------------
     chk("nameless rail is refused, not folded into family '?'",
