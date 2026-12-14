@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -378,22 +379,30 @@ def select_rails(conf, wanted):
     return out, skipped
 
 
-def _resolve_executable(name):
+def _resolve_executable(name, env=None):
     """Full path of a bare command name, or None when PATH has no such command.
 
     Windows process creation without a shell does not apply PATHEXT, so
     subprocess.run(["npm", ...]) raises FileNotFoundError for the npm.cmd shim
     every npm-installed CLI arrives as. shutil.which() follows PATHEXT, so the
     rail is found the same way the shell finds it.
+
+    `env` is the environment the child will run with, so a rail that unsets PATH is
+    resolved the way exec will resolve it, not against this process's PATH.
     """
     if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
         return name
-    found = shutil.which(name)
+    env = os.environ if env is None else env
+    # An unset PATH makes exec search the system default path (confstr _CS_PATH), which is
+    # `os.defpath`; an empty one makes it search the current directory. which() answers None
+    # for both, so it is asked with the PATH the child will actually see.
+    path = env.get("PATH")
+    if path is None:
+        path = os.defpath
+    found = shutil.which(name, path=path)
     if found is None:
-        # An empty PATH makes which() answer None, while a launch with an empty PATH entry
-        # searches the current directory, so a local executable is still runnable.
         local = os.path.join(".", name)
-        if os.environ.get("PATH") == "" and os.path.isfile(local) and os.access(local, os.X_OK):
+        if path == "" and os.path.isfile(local) and os.access(local, os.X_OK):
             return os.path.join(os.getcwd(), name)
         return None
     # A relative PATH entry (PATH=bin:...) gives a relative hit, which would make the launch
@@ -416,9 +425,14 @@ def _run_cmd_rail(rail, prompt, timeout):
     if not cmd_tpl:
         return None, "rail %r has no 'cmd'" % rail.get("name"), 0.0
     t0 = time.time()
+    # The child environment comes first, so the resolution sees the same PATH the launch will.
+    env = dict(os.environ)
+    for k in rail.get("unset_env", []):
+        # e.g. strip a stray API key so a "subscription only" claim stays true.
+        env.pop(k, None)
     # Resolve first: a missing binary must not leave the prompt file behind, and the prompt
     # carries source contents.
-    resolved = _resolve_executable(cmd_tpl[0])
+    resolved = _resolve_executable(cmd_tpl[0], env)
     if resolved is None:
         return None, "not installed on this machine (%s)" % cmd_tpl[0], time.time() - t0
     fd, tmp = tempfile.mkstemp(prefix="secondop-", suffix=".txt")
@@ -431,14 +445,22 @@ def _run_cmd_rail(rail, prompt, timeout):
     uses_file = any("{prompt_file}" in a for a in cmd_tpl)
     cmd = [a.replace("{prompt_file}", tmp) for a in cmd_tpl]
     cmd[0] = resolved
-    env = dict(os.environ)
-    for k in rail.get("unset_env", []):
-        # e.g. strip a stray API key so a "subscription only" claim stays true.
-        env.pop(k, None)
-    try:
-        proc = subprocess.run(cmd, input=None if uses_file else prompt,
+    def _launch(argv):
+        return subprocess.run(argv, input=None if uses_file else prompt,
                               capture_output=True, text=True, encoding="utf-8",
                               errors="replace", timeout=timeout, env=env)
+    try:
+        try:
+            proc = _launch(cmd)
+        except OSError as e:
+            # A PATH entry can name a script whose interpreter is gone, or one this process
+            # may not execute. Exec moves on to the next entry in that case, so give the bare
+            # name back to it rather than reporting a rail as absent.
+            unlaunchable = getattr(e, "errno", None) in (errno.ENOENT, errno.ENOEXEC, errno.EACCES)
+            if not unlaunchable or resolved == cmd_tpl[0]:
+                raise
+            cmd[0] = cmd_tpl[0]
+            proc = _launch(cmd)
     except FileNotFoundError:
         return None, "not installed on this machine (%s)" % cmd[0], time.time() - t0
     except subprocess.TimeoutExpired:
@@ -967,6 +989,51 @@ def cmd_selftest():
             chk("a .. after a symlink keeps the executable which() found",
                 got is not None
                 and os.path.realpath(got) == os.path.realpath(found_exe))
+
+        # A rail that unsets PATH runs under the default path, so that is the PATH it is
+        # resolved against, not this process's.
+        with _tf.TemporaryDirectory() as td:
+            binp = os.path.join(td, "only-on-parent")
+            os.makedirs(binp)
+            exe = os.path.join(binp, "secondop-childpathcheck")
+            with open(exe, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(exe, 0o755)
+            got = _resolve_executable("secondop-childpathcheck", {"PATH": binp})
+            chk("a rail's own PATH is the one resolution uses",
+                got is not None and os.path.realpath(got) == os.path.realpath(exe))
+            chk("an unset PATH does not resolve against the parent's PATH",
+                _resolve_executable("secondop-childpathcheck", {}) is None)
+
+        # An earlier PATH entry can hold a script whose interpreter is gone. exec moves on
+        # to the next entry, so the rail must still run instead of being called absent.
+        with _tf.TemporaryDirectory() as td:
+            stale_dir, good_dir = os.path.join(td, "stale"), os.path.join(td, "good")
+            os.makedirs(stale_dir)
+            os.makedirs(good_dir)
+            stale = os.path.join(stale_dir, "secondop-stalecheck")
+            with open(stale, "w", encoding="utf-8") as fh:
+                fh.write("#!/nonexistent/interpreter\nexit 0\n")
+            os.chmod(stale, 0o755)
+            good = os.path.join(good_dir, "secondop-stalecheck")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho ran\n")
+            os.chmod(good, 0o755)
+            old_path = os.environ.get("PATH")
+            try:
+                os.environ["PATH"] = stale_dir + os.pathsep + good_dir
+                picked = _resolve_executable("secondop-stalecheck")
+                _reply, err, _dt = _run_cmd_rail(
+                    {"name": "stale", "cmd": ["secondop-stalecheck"]}, "hi", 10)
+            finally:
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            chk("which() picks the stale entry first (premise)",
+                picked is not None and os.path.realpath(picked) == os.path.realpath(stale))
+            chk("an unlaunchable PATH entry falls back to the later one",
+                err is None or "not installed" not in err)
 
     # --- rules added after the panel reviewed this file (2026-08-10) ---------------------
     chk("nameless rail is refused, not folded into family '?'",
