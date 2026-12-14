@@ -60,6 +60,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -377,6 +378,19 @@ def select_rails(conf, wanted):
     return out, skipped
 
 
+def _resolve_executable(name):
+    """Full path of a bare command name, or None when PATH has no such command.
+
+    Windows process creation without a shell does not apply PATHEXT, so
+    subprocess.run(["npm", ...]) raises FileNotFoundError for the npm.cmd shim
+    every npm-installed CLI arrives as. shutil.which() follows PATHEXT, so the
+    rail is found the same way the shell finds it.
+    """
+    if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
+        return name
+    return shutil.which(name)
+
+
 def _run_cmd_rail(rail, prompt, timeout):
     """Local CLI rail. Returns (reply|None, err|None, seconds).
 
@@ -398,6 +412,10 @@ def _run_cmd_rail(rail, prompt, timeout):
         return None, "prompt file not writable: %s" % str(e)[:80], time.time() - t0
     uses_file = any("{prompt_file}" in a for a in cmd_tpl)
     cmd = [a.replace("{prompt_file}", tmp) for a in cmd_tpl]
+    resolved = _resolve_executable(cmd[0])
+    if resolved is None:
+        return None, "not installed on this machine (%s)" % cmd[0], time.time() - t0
+    cmd[0] = resolved
     env = dict(os.environ)
     for k in rail.get("unset_env", []):
         # e.g. strip a stray API key so a "subscription only" claim stays true.
@@ -851,6 +869,12 @@ def cmd_selftest():
                                    "cmd": ["definitely-not-a-real-binary-xyz"]}],
                             {"quorum": 2, "timeout_s": 5}, task="selftest", quiet=True)
     chk("dead rail => exit 3, not a crash", rc == 3 and results[0]["reply"] is None)
+    here_exe = os.path.abspath(__file__)
+    chk("an absolute command path is used as given", _resolve_executable(here_exe) == here_exe)
+    chk("an unknown bare name resolves to nothing",
+        _resolve_executable("definitely-not-a-real-binary-xyz") is None)
+    chk("a bare name on PATH resolves to an absolute path",
+        _resolve_executable("python") is None or os.path.isabs(_resolve_executable("python")))
 
     # --- rules added after the panel reviewed this file (2026-08-10) ---------------------
     chk("nameless rail is refused, not folded into family '?'",
