@@ -1018,8 +1018,6 @@ def main(argv=None):
     if a.conf and not os.path.isfile(conf_path):
         sys.stderr.write("ERROR: --conf %s does not exist\n" % a.conf)
         return 2
-    global USAGE_LOG
-    USAGE_LOG = resolve_usage_log(conf_path)
     conf = load_conf(conf_path)
     # Overrides apply BEFORE validation, so a bad --quorum goes through the same helper and
     # exits 2 with the same one-line reason instead of falling through to the panel.
@@ -1032,6 +1030,10 @@ def main(argv=None):
         sys.stderr.write("ERROR: unusable panel config (%s):\n%s\n"
                          % (conf_path, "\n".join("  - " + p for p in problems)))
         return 2
+    # Point the log at the config that passed the checks: a rejected config must not leave
+    # the usage log in a folder the caller is about to delete (the selftest's temp dir).
+    global USAGE_LOG
+    USAGE_LOG = resolve_usage_log(conf_path)
 
     if a.command == "doctor":
         return cmd_doctor(conf)

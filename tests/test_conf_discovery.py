@@ -11,6 +11,16 @@ import secondop_panel as panel  # noqa: E402
 
 
 class ConfDiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        # The resolvers read the env snapshot first, so an exported
+        # SECONDOP_PANEL_CONF/SECONDOP_PANEL_LOG would bypass the patched CONF_PATH.
+        self.env = panel._CONF_ENV, panel._LOG_ENV
+        panel._CONF_ENV = None
+        panel._LOG_ENV = None
+
+    def tearDown(self):
+        panel._CONF_ENV, panel._LOG_ENV = self.env
+
     def test_project_folder_wins_over_the_script_folder(self):
         with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as script:
             local = os.path.join(project, "panel.json")
