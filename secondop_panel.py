@@ -413,6 +413,30 @@ def _resolve_executable(name, env=None):
     return os.path.join(os.getcwd(), found)
 
 
+# A launch can fail before exec starts the program at all: the entry names a script whose
+# interpreter is gone, it may not be executed, it is being written (ETXTBSY), or a symlink
+# loops. Exec itself moves on to the next PATH entry for these, so the bare name is given
+# back to it instead of reporting the rail as absent.
+EXEC_FALLBACK_ERRNOS = frozenset(getattr(errno, n) for n in
+                                ("ENOENT", "ENOEXEC", "EACCES", "EPERM", "ETXTBSY", "ELOOP")
+                                if hasattr(errno, n))
+
+
+def _unusable_hit(name, path):
+    """First PATH entry that holds `name` but is not executable, or None.
+
+    `shutil.which()` answers None for such a file, so the rail would read as absent even
+    though it is installed. The health check shows the difference (codex P2 on #7).
+    """
+    if os.name == "nt":
+        return None                     # which() applies PATHEXT, so nothing hides here
+    for entry in str(path or "").split(os.pathsep):
+        cand = os.path.join(entry or ".", name)
+        if os.path.isfile(cand) and not os.access(cand, os.X_OK):
+            return cand if os.path.isabs(cand) else os.path.join(os.getcwd(), cand)
+    return None
+
+
 def _run_cmd_rail(rail, prompt, timeout):
     """Local CLI rail. Returns (reply|None, err|None, seconds).
 
@@ -434,6 +458,12 @@ def _run_cmd_rail(rail, prompt, timeout):
     # carries source contents.
     resolved = _resolve_executable(cmd_tpl[0], env)
     if resolved is None:
+        path = env.get("PATH")
+        unusable = _unusable_hit(cmd_tpl[0], os.defpath if path is None else path)
+        if unusable is not None:
+            # The command is installed but cannot be run: say so instead of "not installed".
+            return None, "failed to start: %s" % str(
+                PermissionError(errno.EACCES, os.strerror(errno.EACCES), unusable)), time.time() - t0
         return None, "not installed on this machine (%s)" % cmd_tpl[0], time.time() - t0
     fd, tmp = tempfile.mkstemp(prefix="secondop-", suffix=".txt")
     os.close(fd)
@@ -456,7 +486,7 @@ def _run_cmd_rail(rail, prompt, timeout):
             # A PATH entry can name a script whose interpreter is gone, or one this process
             # may not execute. Exec moves on to the next entry in that case, so give the bare
             # name back to it rather than reporting a rail as absent.
-            unlaunchable = getattr(e, "errno", None) in (errno.ENOENT, errno.ENOEXEC, errno.EACCES)
+            unlaunchable = getattr(e, "errno", None) in EXEC_FALLBACK_ERRNOS
             if not unlaunchable or resolved == cmd_tpl[0]:
                 raise
             cmd[0] = cmd_tpl[0]
@@ -1034,6 +1064,34 @@ def cmd_selftest():
                 picked is not None and os.path.realpath(picked) == os.path.realpath(stale))
             chk("an unlaunchable PATH entry falls back to the later one",
                 err is None or "not installed" not in err)
+
+        # A command that is installed but cannot be executed is not absent: the health
+        # check reports DEGRADED, not ABSENT, and the message names the permission (codex
+        # P2 on #7).
+        if os.name != "nt":
+            with _tf.TemporaryDirectory() as td:
+                slow = os.path.join(td, "secondop-noexec")
+                with open(slow, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 0\n")
+                os.chmod(slow, 0o644)
+                old_path = os.environ.get("PATH")
+                try:
+                    os.environ["PATH"] = td
+                    _reply, err, _dt = _run_cmd_rail(
+                        {"name": "noexec", "cmd": ["secondop-noexec"]}, "hi", 10)
+                finally:
+                    if old_path is None:
+                        os.environ.pop("PATH", None)
+                    else:
+                        os.environ["PATH"] = old_path
+                chk("an installed but unexecutable rail is not called absent",
+                    err is not None and "not installed" not in err)
+                chk("its message names the permission",
+                    err is not None and "Permission denied" in err)
+        # A program being written (ETXTBSY) or a looping symlink (ELOOP) also falls back to
+        # the next PATH entry rather than being reported as absent.
+        chk("a busy or looping executable falls back too",
+            errno.ETXTBSY in EXEC_FALLBACK_ERRNOS and errno.ELOOP in EXEC_FALLBACK_ERRNOS)
 
     # --- rules added after the panel reviewed this file (2026-08-10) ---------------------
     chk("nameless rail is refused, not folded into family '?'",
