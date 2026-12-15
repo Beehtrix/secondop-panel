@@ -414,11 +414,13 @@ def _resolve_executable(name, env=None):
 
 
 # A launch can fail before exec starts the program at all: the entry names a script whose
-# interpreter is gone, it may not be executed, it is being written (ETXTBSY), or a symlink
-# loops. Exec itself moves on to the next PATH entry for these, so the bare name is given
-# back to it instead of reporting the rail as absent.
+# interpreter is gone, it may not be executed, it is being written (ETXTBSY), a symlink
+# loops, or its shebang path runs through a regular file (ENOTDIR). Exec itself moves on
+# to the next PATH entry for these, so the bare name is given back to it instead of
+# reporting the rail as absent.
 EXEC_FALLBACK_ERRNOS = frozenset(getattr(errno, n) for n in
-                                ("ENOENT", "ENOEXEC", "EACCES", "EPERM", "ETXTBSY", "ELOOP")
+                                ("ENOENT", "ENOEXEC", "EACCES", "EPERM", "ETXTBSY", "ELOOP",
+                                 "ENOTDIR")
                                 if hasattr(errno, n))
 
 
@@ -1064,6 +1066,39 @@ def cmd_selftest():
                 picked is not None and os.path.realpath(picked) == os.path.realpath(stale))
             chk("an unlaunchable PATH entry falls back to the later one",
                 err is None or "not installed" not in err)
+
+        # A stale shebang whose interpreter path runs through a regular file raises ENOTDIR.
+        # That also falls back to the next PATH entry instead of calling the rail absent.
+        with _tf.TemporaryDirectory() as td:
+            stale_dir, good_dir = os.path.join(td, "stale"), os.path.join(td, "good")
+            os.makedirs(stale_dir)
+            os.makedirs(good_dir)
+            not_dir = os.path.join(td, "not-a-dir")
+            with open(not_dir, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            stale = os.path.join(stale_dir, "secondop-notdircheck")
+            with open(stale, "w", encoding="utf-8") as fh:
+                fh.write("#!%s/python\nexit 0\n" % not_dir)
+            os.chmod(stale, 0o755)
+            good = os.path.join(good_dir, "secondop-notdircheck")
+            with open(good, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho ran\n")
+            os.chmod(good, 0o755)
+            old_path = os.environ.get("PATH")
+            try:
+                os.environ["PATH"] = stale_dir + os.pathsep + good_dir
+                picked = _resolve_executable("secondop-notdircheck")
+                reply, err, _dt = _run_cmd_rail(
+                    {"name": "notdir", "cmd": ["secondop-notdircheck"]}, "hi", 10)
+            finally:
+                if old_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = old_path
+            chk("which() picks the ENOTDIR entry first (premise)",
+                picked is not None and os.path.realpath(picked) == os.path.realpath(stale))
+            chk("an ENOTDIR shebang falls back to the later entry",
+                err is None and (reply or "").strip() == "ran")
 
         # A command that is installed but cannot be executed is not absent: the health
         # check reports DEGRADED, not ABSENT, and the message names the permission (codex
